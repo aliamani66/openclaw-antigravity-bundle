@@ -1,0 +1,12 @@
+node_modules/
+.sessions.json
+*.bak
+*.bak-*
+*.log
+.DS_Store
+Thumbs.db
+.env
+.env.*
+openclaw.json
+accounts.json
+gui_config.json
