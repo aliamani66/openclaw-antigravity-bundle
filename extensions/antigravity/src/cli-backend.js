@@ -6,7 +6,7 @@
 //
 // AGY's event/step_update/result dialect is translated by the public JSONL hook.
 // The native CLI retains inference, tools, authentication, and compaction ownership.
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import {
@@ -73,6 +73,96 @@ export function resolveAntigravityCommand(
   return requested;
 }
 
+function readProcEnviron(procDir, pid) {
+  const vars = {};
+  const raw = readFileSync(join(procDir, pid, "environ"), "utf8");
+  for (const entry of raw.split("\0")) {
+    if (!entry) continue;
+    const eq = entry.indexOf("=");
+    if (eq <= 0) continue;
+    vars[entry.slice(0, eq)] = entry.slice(eq + 1);
+  }
+  return vars;
+}
+
+function dbusSocketExists(address, fileExists = existsSync) {
+  if (!address) return false;
+  const match = /^unix:[^;]*\bpath=([^,;]+)/.exec(address);
+  return match ? fileExists(match[1]) : true;
+}
+
+/**
+ * Locate the active GNOME desktop session's D-Bus bus and GNOME Keyring control dir
+ * so OpenClaw's `agy` spawns share the same Secret Service as Antigravity Desktop
+ * and Antigravity Tools (mirroring `~/.local/bin/antigravity-tools-service`).
+ */
+export function resolveDesktopSessionEnv({
+  procDir = "/proc",
+  uid = typeof process.getuid === "function" ? process.getuid() : null,
+  fileExists = existsSync,
+} = {}) {
+  if (process.platform !== "linux" || uid === null) {
+    return null;
+  }
+  let entries;
+  try {
+    entries = readdirSync(procDir).filter((name) => /^\d+$/.test(name));
+  } catch {
+    return null;
+  }
+  entries.sort((a, b) => Number(a) - Number(b));
+
+  const readOwnedEnv = (pid, expectedComm) => {
+    try {
+      const pidDir = join(procDir, pid);
+      if (statSync(pidDir).uid !== uid) return null;
+      const comm = readFileSync(join(pidDir, "comm"), "utf8").trim();
+      if (comm !== expectedComm) return null;
+      return readProcEnviron(procDir, pid);
+    } catch {
+      return null;
+    }
+  };
+
+  let session;
+  for (const pid of entries) {
+    const vars = readOwnedEnv(pid, "gnome-session-b");
+    if (!vars) continue;
+    const dbusAddress = vars.DBUS_SESSION_BUS_ADDRESS?.trim();
+    const display = vars.DISPLAY?.trim();
+    if (!dbusAddress || !display || !dbusSocketExists(dbusAddress, fileExists)) {
+      continue;
+    }
+    const keyringControl = vars.GNOME_KEYRING_CONTROL?.trim();
+    session = {
+      DBUS_SESSION_BUS_ADDRESS: dbusAddress,
+      DISPLAY: display,
+      GNOME_KEYRING_CONTROL:
+        keyringControl && fileExists(keyringControl) ? keyringControl : undefined,
+    };
+    break;
+  }
+  if (!session) {
+    return null;
+  }
+
+  if (!session.GNOME_KEYRING_CONTROL) {
+    for (const pid of entries) {
+      const vars = readOwnedEnv(pid, "gnome-shell");
+      if (!vars) continue;
+      if (vars.DBUS_SESSION_BUS_ADDRESS?.trim() !== session.DBUS_SESSION_BUS_ADDRESS) {
+        continue;
+      }
+      const keyringControl = vars.GNOME_KEYRING_CONTROL?.trim();
+      if (keyringControl && fileExists(keyringControl)) {
+        session.GNOME_KEYRING_CONTROL = keyringControl;
+        break;
+      }
+    }
+  }
+  return session;
+}
+
 /**
  * Inherit the host env and put the agy installer location on PATH so `execFile`
  * can find `agy` even when the Gateway service PATH does not include it.
@@ -81,6 +171,19 @@ export function resolveAntigravityCommand(
  */
 export function buildAntigravityCommandEnv(env = process.env) {
   const merged = { ...process.env, ...env };
+  const desktopEnv = resolveDesktopSessionEnv();
+  if (desktopEnv?.DBUS_SESSION_BUS_ADDRESS) {
+    if (merged.DBUS_SESSION_BUS_ADDRESS !== desktopEnv.DBUS_SESSION_BUS_ADDRESS) {
+      delete merged.GNOME_KEYRING_CONTROL;
+      merged.DBUS_SESSION_BUS_ADDRESS = desktopEnv.DBUS_SESSION_BUS_ADDRESS;
+    }
+    if (desktopEnv.GNOME_KEYRING_CONTROL && !merged.GNOME_KEYRING_CONTROL) {
+      merged.GNOME_KEYRING_CONTROL = desktopEnv.GNOME_KEYRING_CONTROL;
+    }
+    if (!merged.DISPLAY && desktopEnv.DISPLAY) {
+      merged.DISPLAY = desktopEnv.DISPLAY;
+    }
+  }
   const home = merged.HOME || merged.USERPROFILE || homedir();
   const extraDirs = [join(home, ".local", "bin"), join(home, ".gemini", "bin")];
   const rawPaths = [];
